@@ -1,0 +1,129 @@
+name: Build CM14.0.1 Kernel (santos10)
+
+on:
+  push:
+    branches: [ master, main, cm-14.0 ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-20.04   # 20.04 has better compat with old gcc / 32-bit toolchains
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            libncurses5-dev libncursesw5-dev \
+            gcc-multilib g++-multilib \
+            cpio rsync zip unzip \
+            git wget xz-utils \
+            device-tree-compiler \
+            gcc-9 g++-9 \
+            libc6-i386
+
+      - name: Set gcc-9 as default (3.x kernels don't build with gcc-10+)
+        run: |
+          sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-9 90 \
+            --slave /usr/bin/g++ g++ /usr/bin/g++-9
+          gcc --version
+
+      - name: Cache kernel build artifacts (optional speedup)
+        uses: actions/cache@v4
+        with:
+          path: |
+            out
+          key: ${{ runner.os }}-kernel-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-kernel-
+
+      - name: Prepare output directory
+        run: mkdir -p out
+
+      - name: Detect arch (santos10 = x86)
+        run: |
+          if [ -f arch/x86/configs/i386_defconfig ]; then
+            echo "ARCH=x86" >> $GITHUB_ENV
+          elif [ -f arch/arm/configs/defconfig ]; then
+            echo "ARCH=arm" >> $GITHUB_ENV
+          fi
+          echo "CROSS_COMPILE=" >> $GITHUB_ENV
+          echo "ARCH"=$ARCH
+
+      - name: Configure kernel
+        run: |
+          export ARCH=x86
+          export CROSS_COMPILE=
+          # Try the device defconfig names commonly used for santos10
+          if [ -f arch/x86/configs/santos10_defconfig ]; then
+            make ARCH=x86 O=out santos10_defconfig
+          elif [ -f arch/x86/configs/i386_defconfig ]; then
+            make ARCH=x86 O=out i386_defconfig
+          else
+            echo "!! No known defconfig found. Listing available:"
+            ls arch/x86/configs/ | head -50
+            exit 1
+          fi
+
+      - name: Build kernel
+        run: |
+          export ARCH=x86
+          export CROSS_COMPILE=
+          export KCFLAGS="-Wno-error"
+          make -j$(nproc) ARCH=x86 O=out \
+            bzImage modules \
+            CONFIG_DEBUG_INFO=n \
+            KCFLAGS="-Wno-error -fno-pie" \
+            2>&1 | tee build.log
+
+      - name: Locate kernel binary
+        run: |
+          echo "=== output dir ==="
+          find out/arch/x86/boot -maxdepth 1 -type f -exec ls -lh {} \;
+          if [ -f out/arch/x86/boot/bzImage ]; then
+            cp out/arch/x86/boot/bzImage bzImage
+            echo "Found bzImage!"
+          elif [ -f out/arch/x86/boot/zImage ]; then
+            cp out/arch/x86/boot/zImage zImage
+            echo "Found zImage!"
+          else
+            echo "No kernel binary found, dumping boot dir:"
+            ls -la out/arch/x86/boot/ || true
+            exit 1
+          fi
+
+      - name: Package artifacts
+        run: |
+          mkdir -p artifacts
+          [ -f bzImage ] && cp bzImage artifacts/
+          [ -f zImage ] && cp zImage artifacts/
+          cp out/.config artifacts/kernel.config 2>/dev/null || true
+          [ -f System.map ] && cp System.map artifacts/ || cp out/System.map artifacts/ 2>/dev/null || true
+          # Include modules if built
+          if [ -d out/lib/modules ]; then
+            tar -C out/lib/modules -czf artifacts/modules.tar.gz . || true
+          fi
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: santos10-kernel-cm14
+          path: artifacts/*
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 7
